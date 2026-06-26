@@ -1,644 +1,619 @@
 """
-╔══════════════════════════════════════════════════════════╗
-║        NEXUS FOCUS — CYBERPUNK POMODORO SYSTEM           ║
-║        Sistema de Controlo de Produtividade v2.0         ║
-╚══════════════════════════════════════════════════════════╝
+Cyberpunk Pomodoro - Sistema de estudo com interface futurista + Spotify.
+
+Requisitos:
+    pip install customtkinter spotipy
+
+Spotify (opcional):
+    1. https://developer.spotify.com/dashboard -> Create app
+    2. Redirect URI: http://127.0.0.1:8888/callback
+    3. Cola Client ID + Client Secret no painel Spotify da app.
+
+Executar:
+    python pomodoro_cyberpunk.py
 """
 
-import customtkinter as ctk
-import tkinter as tk
-from tkinter import font
-import threading
-import time
-import math
-import json
 import os
 import sys
-from datetime import datetime, timedelta
+import time
+import json
+import threading
+import webbrowser
+import customtkinter as ctk
+from tkinter import font as tkfont
 
-# ─── COLOUR PALETTE ────────────────────────────────────────
-COLOURS = {
-    "bg_void":      "#050508",
-    "bg_panel":     "#0a0a12",
-    "bg_card":      "#0f0f1a",
-    "bg_surface":   "#141425",
-    "neon_cyan":    "#00ffff",
-    "neon_pink":    "#ff00ff",
-    "neon_purple":  "#8a2be2",
-    "neon_green":   "#00ff88",
-    "neon_amber":   "#ffaa00",
-    "dim_cyan":     "#004444",
-    "dim_pink":     "#440044",
-    "dim_purple":   "#2a0a4a",
-    "text_bright":  "#e0e8ff",
-    "text_mid":     "#8090b0",
-    "text_dim":     "#404060",
-    "danger":       "#ff2244",
-    "success":      "#00ff88",
-}
+# ---------- Spotify (lazy import) ----------
+try:
+    import spotipy
+    from spotipy.oauth2 import SpotifyOAuth
+    SPOTIPY_AVAILABLE = True
+except Exception:
+    SPOTIPY_AVAILABLE = False
 
-# ─── XP SYSTEM ─────────────────────────────────────────────
-XP_PER_CYCLE    = 100
-XP_PER_LEVEL    = 500
-LEVEL_NAMES     = [
-    "RECRUIT", "OPERATIVE", "SPECIALIST", "AGENT",
-    "ELITE", "COMMANDER", "LEGEND", "NEXUS"
-]
 
-# ─── SOUND (beep via terminal bell — no external deps) ──────
-def beep(kind="study"):
-    """Cross-platform audio cue using winsound / afplay / beep."""
+# ---------- Som suave ----------
+def play_soft_tone(freq=520, dur=90):
+    """Beep curto, grave e discreto. Não bloqueia a UI."""
+    def _worker():
+        try:
+            if sys.platform.startswith("win"):
+                import winsound
+                winsound.Beep(int(freq), int(dur))
+            elif sys.platform == "darwin":
+                # macOS: som de sistema baixinho
+                os.system("afplay /System/Library/Sounds/Tink.aiff >/dev/null 2>&1 &")
+            else:
+                # Linux fallback discreto
+                print("\a", end="", flush=True)
+        except Exception:
+            pass
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+# ---------- Paleta Cyberpunk ----------
+COLOR_BG          = "#05060a"
+COLOR_PANEL       = "#0b0f1a"
+COLOR_PANEL_ALT   = "#10162a"
+COLOR_BORDER      = "#1a2240"
+COLOR_CYAN        = "#00ffff"
+COLOR_MAGENTA     = "#ff00ff"
+COLOR_PURPLE      = "#8a2be2"
+COLOR_GREEN       = "#39ff14"
+COLOR_DIM         = "#5566aa"
+COLOR_TEXT        = "#d8e6ff"
+COLOR_DANGER      = "#ff2e63"
+COLOR_SPOTIFY     = "#1db954"
+
+
+def pick_mono_font(size, weight="normal"):
+    candidates = ["Orbitron", "Share Tech Mono", "OCR A Extended",
+                  "Consolas", "Courier New", "Menlo", "monospace"]
+    available = set(tkfont.families())
+    for c in candidates:
+        if c in available:
+            return ctk.CTkFont(family=c, size=size, weight=weight)
+    return ctk.CTkFont(family="Consolas", size=size, weight=weight)
+
+
+STATS_FILE = os.path.join(os.path.expanduser("~"), ".cyberpunk_pomodoro.json")
+SPOTIFY_CACHE = os.path.join(os.path.expanduser("~"), ".cyberpunk_pomodoro_spotify_cache")
+SPOTIFY_SCOPE = "user-read-playback-state user-modify-playback-state user-read-currently-playing"
+SPOTIFY_REDIRECT = "http://127.0.0.1:8888/callback"
+
+
+def load_stats():
     try:
-        if sys.platform == "win32":
-            import winsound
-            freqs = {"study": 880, "pause": 440, "complete": 1200}
-            winsound.Beep(freqs.get(kind, 880), 250)
-        elif sys.platform == "darwin":
-            os.system("afplay /System/Library/Sounds/Glass.aiff &>/dev/null &")
-        else:
-            os.system("paplay /usr/share/sounds/freedesktop/stereo/complete.oga &>/dev/null 2>&1 || echo -e '\a'")
+        with open(STATS_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
     except Exception:
-        print("\a", end="", flush=True)
+        d = {}
+    d.setdefault("total_seconds", 0)
+    d.setdefault("total_cycles", 0)
+    d.setdefault("xp", 0)
+    d.setdefault("level", 1)
+    d.setdefault("spotify_client_id", "")
+    d.setdefault("spotify_client_secret", "")
+    return d
 
 
-# ═══════════════════════════════════════════════════════════
-#   MAIN APPLICATION
-# ═══════════════════════════════════════════════════════════
-class NexusFocusApp(ctk.CTk):
+def save_stats(stats):
+    try:
+        with open(STATS_FILE, "w", encoding="utf-8") as f:
+            json.dump(stats, f)
+    except Exception:
+        pass
+
+
+# ============================================================
+class PomodoroApp(ctk.CTk):
+    XP_PER_CYCLE = 25
+    XP_PER_LEVEL = 100
+
     def __init__(self):
         super().__init__()
-
-        # ── Window setup ──────────────────────────────────
-        self.title("NEXUS FOCUS // PRODUCTIVITY OS v2.0")
-        self.geometry("1100x760")
-        self.minsize(960, 700)
-        self.configure(fg_color=COLOURS["bg_void"])
         ctk.set_appearance_mode("dark")
+        self.title("◣ CYBER//POMODORO v1.1 ◢")
+        self.geometry("1180x720")
+        self.minsize(1040, 660)
+        self.configure(fg_color=COLOR_BG)
 
-        # ── State ─────────────────────────────────────────
-        self.study_minutes   = tk.IntVar(value=25)
-        self.break_minutes   = tk.IntVar(value=5)
-        self.is_running      = False
-        self.is_study_mode   = True
-        self.deep_focus_on   = False
-        self.timer_seconds   = self.study_minutes.get() * 60
-        self.total_seconds   = self.timer_seconds
-        self.cycles_done     = 0
-        self.xp_total        = 0
-        self.level           = 0
-        self.total_study_sec = 0
-        self._timer_thread   = None
-        self._stop_event     = threading.Event()
-        self._pulse_angle    = 0.0
-        self._glow_cycle     = 0
+        # Fontes
+        self.font_digital = pick_mono_font(96, "bold")
+        self.font_h1      = pick_mono_font(20, "bold")
+        self.font_h2      = pick_mono_font(14, "bold")
+        self.font_body    = pick_mono_font(12)
+        self.font_small   = pick_mono_font(10)
+        self.font_btn     = pick_mono_font(13, "bold")
 
-        # ── Fonts ─────────────────────────────────────────
-        available = list(font.families())
-        mono_candidates = ["JetBrains Mono", "Fira Code", "Cascadia Code",
-                           "Consolas", "Courier New", "monospace"]
-        self._mono = next((f for f in mono_candidates if f in available), "Courier New")
+        # Estado
+        self.study_min = ctk.IntVar(value=25)
+        self.break_min = ctk.IntVar(value=5)
+        self.is_running = False
+        self.is_paused_mode = False
+        self.remaining = self.study_min.get() * 60
+        self.total_for_phase = self.remaining
+        self.after_id = None
+        self.cycles_session = 0
+        self.deep_focus = False
+        self.session_seconds_studied = 0
+
+        self.stats = load_stats()
+
+        # Spotify
+        self.sp = None
+        self.spotify_auto_pause = ctk.BooleanVar(value=True)
+        self._spotify_poll_id = None
 
         self._build_ui()
-        self._animate()
+        self._refresh_timer_label()
+        self._refresh_stats_panel()
+        self._refresh_xp_panel()
 
-    # ════════════════════════════════════════════════════
-    #   UI CONSTRUCTION
-    # ════════════════════════════════════════════════════
+        # tenta auto-login se tiver credenciais e cache
+        if SPOTIPY_AVAILABLE and self.stats["spotify_client_id"] and os.path.exists(SPOTIFY_CACHE):
+            self.after(300, lambda: self.connect_spotify(silent=True))
+
+    # ---------- UI ----------
     def _build_ui(self):
-        # ── Top header bar ────────────────────────────────
-        self._build_header()
+        self.grid_columnconfigure(0, weight=3)
+        self.grid_columnconfigure(1, weight=2)
+        self.grid_rowconfigure(0, weight=1)
 
-        # ── Main content: left panel + centre + right panel
-        content = ctk.CTkFrame(self, fg_color="transparent")
-        content.pack(fill="both", expand=True, padx=16, pady=(0, 16))
-        content.columnconfigure(0, weight=0)
-        content.columnconfigure(1, weight=1)
-        content.columnconfigure(2, weight=0)
-        content.rowconfigure(0, weight=1)
+        self.main_panel = ctk.CTkFrame(
+            self, fg_color=COLOR_PANEL, border_color=COLOR_CYAN,
+            border_width=2, corner_radius=14,
+        )
+        self.main_panel.grid(row=0, column=0, sticky="nsew", padx=16, pady=16)
+        self.main_panel.grid_columnconfigure(0, weight=1)
 
-        self._build_left_panel(content)
-        self._build_centre_panel(content)
-        self._build_right_panel(content)
+        header = ctk.CTkFrame(self.main_panel, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=20, pady=(18, 8))
+        header.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(header, text="◣ CYBER // POMODORO ◢",
+                     text_color=COLOR_MAGENTA, font=self.font_h1)\
+            .grid(row=0, column=0, sticky="w")
+        self.mode_label = ctk.CTkLabel(header, text="● STUDY MODE",
+                                       text_color=COLOR_CYAN, font=self.font_h2)
+        self.mode_label.grid(row=0, column=2, sticky="e")
 
-    # ── HEADER ────────────────────────────────────────────
-    def _build_header(self):
-        hdr = ctk.CTkFrame(self, fg_color=COLOURS["bg_panel"],
-                           corner_radius=0, height=54)
-        hdr.pack(fill="x")
-        hdr.pack_propagate(False)
+        self.timer_label = ctk.CTkLabel(self.main_panel, text="25:00",
+                                        text_color=COLOR_CYAN, font=self.font_digital)
+        self.timer_label.grid(row=1, column=0, pady=(20, 0))
 
-        # Left: logo
-        logo_frame = ctk.CTkFrame(hdr, fg_color="transparent")
-        logo_frame.pack(side="left", padx=20)
+        self.phase_sub = ctk.CTkLabel(self.main_panel,
+                                      text="> ready to engage focus protocol",
+                                      text_color=COLOR_DIM, font=self.font_body)
+        self.phase_sub.grid(row=2, column=0, pady=(0, 16))
 
-        ctk.CTkLabel(logo_frame, text="◈ NEXUS",
-                     font=(self._mono, 20, "bold"),
-                     text_color=COLOURS["neon_cyan"]).pack(side="left")
-        ctk.CTkLabel(logo_frame, text=" FOCUS",
-                     font=(self._mono, 20, "bold"),
-                     text_color=COLOURS["neon_pink"]).pack(side="left")
-        ctk.CTkLabel(logo_frame, text=" // PRODUCTIVITY OS v2.0",
-                     font=(self._mono, 10),
-                     text_color=COLOURS["text_dim"]).pack(side="left", padx=(4, 0))
+        self.progress = ctk.CTkProgressBar(
+            self.main_panel, height=14, corner_radius=4,
+            progress_color=COLOR_CYAN, fg_color=COLOR_PANEL_ALT,
+            border_color=COLOR_CYAN, border_width=1,
+        )
+        self.progress.grid(row=3, column=0, sticky="ew", padx=40, pady=(6, 18))
+        self.progress.set(0)
 
-        # Right: clock
-        self._clock_lbl = ctk.CTkLabel(hdr, text="",
-                                        font=(self._mono, 13),
-                                        text_color=COLOURS["text_mid"])
-        self._clock_lbl.pack(side="right", padx=20)
-        self._tick_clock()
+        cfg = ctk.CTkFrame(self.main_panel, fg_color=COLOR_PANEL_ALT,
+                           corner_radius=10, border_color=COLOR_BORDER, border_width=1)
+        cfg.grid(row=4, column=0, sticky="ew", padx=40, pady=(0, 14))
+        cfg.grid_columnconfigure((0, 1), weight=1)
+        self._build_time_input(cfg, "STUDY (min)", self.study_min, 0, COLOR_CYAN)
+        self._build_time_input(cfg, "BREAK (min)", self.break_min, 1, COLOR_MAGENTA)
 
-    # ── LEFT PANEL (config + XP) ───────────────────────────
-    def _build_left_panel(self, parent):
-        panel = ctk.CTkFrame(parent, fg_color=COLOURS["bg_panel"],
-                             corner_radius=12, width=240)
-        panel.grid(row=0, column=0, sticky="ns", padx=(0, 12), pady=4)
-        panel.pack_propagate(False)
-        panel.grid_propagate(False)
+        btns = ctk.CTkFrame(self.main_panel, fg_color="transparent")
+        btns.grid(row=5, column=0, pady=(4, 14))
+        self.start_btn = self._neon_button(btns, "▶  START", COLOR_GREEN, self.start)
+        self.start_btn.grid(row=0, column=0, padx=8)
+        self.stop_btn = self._neon_button(btns, "■  STOP", COLOR_DANGER, self.stop)
+        self.stop_btn.grid(row=0, column=1, padx=8)
+        self.reset_btn = self._neon_button(btns, "↻  RESET", COLOR_PURPLE, self.reset)
+        self.reset_btn.grid(row=0, column=2, padx=8)
+        self.deep_btn = self._neon_button(btns, "◈  DEEP FOCUS", COLOR_MAGENTA, self.toggle_deep_focus)
+        self.deep_btn.grid(row=0, column=3, padx=8)
 
-        self._section_label(panel, "⚙  CONFIGURATION")
+        # Painel Spotify (dentro do main)
+        self._build_spotify_panel()
 
-        # Study time
-        self._config_row(panel, "STUDY DURATION",
-                         self.study_minutes, 5, 90, "min")
-        # Break time
-        self._config_row(panel, "BREAK DURATION",
-                         self.break_minutes, 1, 30, "min")
+        # Painel lateral
+        self._build_side_panel()
 
-        sep = ctk.CTkFrame(panel, fg_color=COLOURS["dim_purple"], height=1)
-        sep.pack(fill="x", padx=14, pady=12)
+    def _build_time_input(self, parent, label, var, col, color):
+        wrap = ctk.CTkFrame(parent, fg_color="transparent")
+        wrap.grid(row=0, column=col, padx=14, pady=12, sticky="ew")
+        wrap.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(wrap, text=label, text_color=color, font=self.font_h2)\
+            .grid(row=0, column=0, sticky="w")
+        row = ctk.CTkFrame(wrap, fg_color="transparent")
+        row.grid(row=1, column=0, sticky="ew", pady=(6, 0))
 
-        self._section_label(panel, "◈  OPERATIVE STATUS")
+        def dec():
+            if var.get() > 1:
+                var.set(var.get() - 1)
+                if not self.is_running: self._sync_remaining()
+        def inc():
+            if var.get() < 180:
+                var.set(var.get() + 1)
+                if not self.is_running: self._sync_remaining()
 
-        # Level badge
-        self._level_badge = ctk.CTkLabel(panel, text="",
-                                          font=(self._mono, 22, "bold"),
-                                          text_color=COLOURS["neon_purple"])
-        self._level_badge.pack(pady=(4, 0))
+        ctk.CTkButton(row, text="−", width=36, height=32,
+                      fg_color=COLOR_PANEL, hover_color=COLOR_BORDER,
+                      border_color=color, border_width=1, text_color=color,
+                      font=self.font_btn, command=dec).pack(side="left")
+        ctk.CTkLabel(row, textvariable=var, width=60, text_color=COLOR_TEXT,
+                     font=pick_mono_font(20, "bold")).pack(side="left", padx=8)
+        ctk.CTkButton(row, text="+", width=36, height=32,
+                      fg_color=COLOR_PANEL, hover_color=COLOR_BORDER,
+                      border_color=color, border_width=1, text_color=color,
+                      font=self.font_btn, command=inc).pack(side="left")
 
-        self._level_name_lbl = ctk.CTkLabel(panel, text="",
-                                              font=(self._mono, 9),
-                                              text_color=COLOURS["text_mid"])
-        self._level_name_lbl.pack()
-
-        # XP bar label
-        xp_row = ctk.CTkFrame(panel, fg_color="transparent")
-        xp_row.pack(fill="x", padx=14, pady=(8, 2))
-        ctk.CTkLabel(xp_row, text="XP", font=(self._mono, 9),
-                     text_color=COLOURS["neon_purple"]).pack(side="left")
-        self._xp_count_lbl = ctk.CTkLabel(xp_row, text="0 / 500",
-                                            font=(self._mono, 9),
-                                            text_color=COLOURS["text_mid"])
-        self._xp_count_lbl.pack(side="right")
-
-        # XP progress bar
-        self._xp_bar = ctk.CTkProgressBar(panel, width=212,
-                                            progress_color=COLOURS["neon_purple"],
-                                            fg_color=COLOURS["bg_surface"],
-                                            corner_radius=3, height=8)
-        self._xp_bar.set(0)
-        self._xp_bar.pack(padx=14, pady=(0, 12))
-
-        sep2 = ctk.CTkFrame(panel, fg_color=COLOURS["dim_purple"], height=1)
-        sep2.pack(fill="x", padx=14, pady=8)
-
-        self._section_label(panel, "◫  DEEP FOCUS MODE")
-
-        self._deep_btn = ctk.CTkButton(
-            panel, text="⚡ ACTIVATE DEEP FOCUS",
-            font=(self._mono, 10, "bold"),
-            fg_color=COLOURS["dim_purple"],
-            hover_color=COLOURS["neon_purple"],
-            text_color=COLOURS["neon_purple"],
-            border_color=COLOURS["neon_purple"],
-            border_width=1,
-            corner_radius=6, height=34,
-            command=self._toggle_deep_focus)
-        self._deep_btn.pack(padx=14, fill="x", pady=(4, 14))
-
-        self._update_xp_panel()
-
-    def _config_row(self, parent, label_text, var, from_, to, unit):
-        ctk.CTkLabel(parent, text=label_text,
-                     font=(self._mono, 9),
-                     text_color=COLOURS["text_mid"]).pack(padx=14, anchor="w", pady=(8, 0))
-
-        row = ctk.CTkFrame(parent, fg_color="transparent")
-        row.pack(fill="x", padx=14, pady=(2, 0))
-
-        val_lbl = ctk.CTkLabel(row, text=f"{var.get():02d} {unit}",
-                                font=(self._mono, 16, "bold"),
-                                text_color=COLOURS["neon_cyan"])
-        val_lbl.pack(side="right")
-
-        slider = ctk.CTkSlider(row, from_=from_, to=to, variable=var,
-                                progress_color=COLOURS["neon_cyan"],
-                                button_color=COLOURS["neon_cyan"],
-                                button_hover_color=COLOURS["text_bright"],
-                                fg_color=COLOURS["bg_surface"],
-                                height=14)
-        slider.pack(side="left", fill="x", expand=True, padx=(0, 8))
-
-        def on_change(_):
-            val_lbl.configure(text=f"{var.get():02d} {unit}")
-            if not self.is_running:
-                self._reset_timer()
-
-        slider.configure(command=on_change)
-
-    def _section_label(self, parent, text):
-        ctk.CTkLabel(parent, text=text,
-                     font=(self._mono, 9, "bold"),
-                     text_color=COLOURS["neon_pink"]).pack(
-            anchor="w", padx=14, pady=(16, 4))
-
-    # ── CENTRE PANEL (timer + controls) ───────────────────
-    def _build_centre_panel(self, parent):
-        panel = ctk.CTkFrame(parent, fg_color=COLOURS["bg_panel"],
-                             corner_radius=12)
-        panel.grid(row=0, column=1, sticky="nsew", padx=0, pady=4)
-
-        # Mode label
-        self._mode_lbl = ctk.CTkLabel(panel, text="",
-                                       font=(self._mono, 11, "bold"),
-                                       text_color=COLOURS["neon_pink"])
-        self._mode_lbl.pack(pady=(28, 0))
-
-        # Canvas for circular arc + timer text
-        self._canvas = tk.Canvas(panel, width=300, height=300,
-                                  bg=COLOURS["bg_panel"],
-                                  highlightthickness=0)
-        self._canvas.pack(pady=(8, 0))
-        self._draw_ring(1.0)
-
-        # Digital timer label (large)
-        self._timer_lbl = ctk.CTkLabel(panel, text="25:00",
-                                         font=(self._mono, 72, "bold"),
-                                         text_color=COLOURS["neon_cyan"])
-        self._timer_lbl.pack(pady=(4, 0))
-
-        # Sub-label: cycle info
-        self._sub_lbl = ctk.CTkLabel(panel, text="READY TO INITIATE",
-                                       font=(self._mono, 11),
-                                       text_color=COLOURS["text_mid"])
-        self._sub_lbl.pack(pady=(0, 12))
-
-        # Progress bar (linear)
-        self._progress = ctk.CTkProgressBar(panel, width=320, height=10,
-                                             progress_color=COLOURS["neon_cyan"],
-                                             fg_color=COLOURS["bg_surface"],
-                                             corner_radius=5)
-        self._progress.set(1.0)
-        self._progress.pack(pady=(0, 20))
-
-        # Control buttons
-        btn_row = ctk.CTkFrame(panel, fg_color="transparent")
-        btn_row.pack(pady=4)
-
-        self._start_btn = self._cyber_btn(btn_row, "▶  START",
-                                           COLOURS["neon_cyan"],
-                                           COLOURS["dim_cyan"],
-                                           self._start_timer)
-        self._start_btn.grid(row=0, column=0, padx=8)
-
-        self._stop_btn = self._cyber_btn(btn_row, "◼  STOP",
-                                          COLOURS["neon_pink"],
-                                          COLOURS["dim_pink"],
-                                          self._stop_timer)
-        self._stop_btn.grid(row=0, column=1, padx=8)
-
-        self._reset_btn = self._cyber_btn(btn_row, "↺  RESET",
-                                           COLOURS["neon_purple"],
-                                           COLOURS["dim_purple"],
-                                           self._reset_timer)
-        self._reset_btn.grid(row=0, column=2, padx=8)
-
-        self._update_mode_display()
-
-    def _cyber_btn(self, parent, text, neon, dim, cmd):
+    def _neon_button(self, parent, text, color, cmd, width=140, height=42):
         return ctk.CTkButton(
-            parent, text=text,
-            font=(self._mono, 11, "bold"),
-            fg_color=dim, hover_color=neon,
-            text_color=neon,
-            border_color=neon, border_width=1,
-            corner_radius=8, width=120, height=42,
-            command=cmd)
+            parent, text=text, command=cmd,
+            font=self.font_btn, width=width, height=height,
+            fg_color=COLOR_PANEL_ALT, hover_color=color,
+            text_color=color, border_color=color, border_width=2,
+            corner_radius=8,
+        )
 
-    # ── RIGHT PANEL (stats) ────────────────────────────────
-    def _build_right_panel(self, parent):
-        panel = ctk.CTkFrame(parent, fg_color=COLOURS["bg_panel"],
-                             corner_radius=12, width=240)
-        panel.grid(row=0, column=2, sticky="ns", padx=(12, 0), pady=4)
-        panel.pack_propagate(False)
-        panel.grid_propagate(False)
+    def _build_spotify_panel(self):
+        self.spotify_frame = ctk.CTkFrame(
+            self.main_panel, fg_color=COLOR_PANEL_ALT,
+            border_color=COLOR_SPOTIFY, border_width=1, corner_radius=10,
+        )
+        self.spotify_frame.grid(row=6, column=0, sticky="ew", padx=40, pady=(0, 22))
+        self.spotify_frame.grid_columnconfigure(0, weight=1)
 
-        self._section_label(panel, "📊  MISSION STATS")
+        header = ctk.CTkFrame(self.spotify_frame, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
+        header.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(header, text="♪ SPOTIFY LINK",
+                     text_color=COLOR_SPOTIFY, font=self.font_h2)\
+            .grid(row=0, column=0, sticky="w")
+        self.sp_status = ctk.CTkLabel(header, text="○ offline",
+                                      text_color=COLOR_DIM, font=self.font_small)
+        self.sp_status.grid(row=0, column=2, sticky="e")
 
-        stats = [
-            ("CYCLES COMPLETE",  "cycles"),
-            ("TOTAL STUDY TIME", "study_time"),
-            ("SESSION STARTED",  "session"),
-            ("CURRENT STREAK",   "streak"),
-        ]
-        self._stat_lbls = {}
-        for title, key in stats:
-            ctk.CTkLabel(panel, text=title,
-                         font=(self._mono, 8),
-                         text_color=COLOURS["text_dim"]).pack(
-                anchor="w", padx=14, pady=(14, 0))
-            lbl = ctk.CTkLabel(panel, text="—",
-                               font=(self._mono, 18, "bold"),
-                               text_color=COLOURS["neon_green"])
-            lbl.pack(anchor="w", padx=14)
-            self._stat_lbls[key] = lbl
+        self.sp_track = ctk.CTkLabel(
+            self.spotify_frame,
+            text="not connected — paste credentials below" if SPOTIPY_AVAILABLE
+                 else "spotipy not installed: pip install spotipy",
+            text_color=COLOR_TEXT, font=self.font_body, anchor="w",
+        )
+        self.sp_track.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 6))
 
-        # Session start
-        self._stat_lbls["session"].configure(
-            text=datetime.now().strftime("%H:%M"))
-        self._streak = 0
+        # Credenciais (mostra só se ainda não há)
+        self.cred_frame = ctk.CTkFrame(self.spotify_frame, fg_color="transparent")
+        self.cred_frame.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 8))
+        self.cred_frame.grid_columnconfigure((0, 1), weight=1)
 
-        sep = ctk.CTkFrame(panel, fg_color=COLOURS["dim_purple"], height=1)
-        sep.pack(fill="x", padx=14, pady=16)
+        self.cid_entry = ctk.CTkEntry(self.cred_frame, placeholder_text="Client ID",
+                                      fg_color=COLOR_BG, border_color=COLOR_BORDER,
+                                      text_color=COLOR_TEXT, font=self.font_body)
+        self.cid_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.csec_entry = ctk.CTkEntry(self.cred_frame, placeholder_text="Client Secret",
+                                       fg_color=COLOR_BG, border_color=COLOR_BORDER,
+                                       text_color=COLOR_TEXT, font=self.font_body, show="•")
+        self.csec_entry.grid(row=0, column=1, sticky="ew", padx=(6, 0))
 
-        self._section_label(panel, "⏱  CYCLE LOG")
+        if self.stats["spotify_client_id"]:
+            self.cid_entry.insert(0, self.stats["spotify_client_id"])
+        if self.stats["spotify_client_secret"]:
+            self.csec_entry.insert(0, self.stats["spotify_client_secret"])
 
-        self._log_frame = ctk.CTkScrollableFrame(
-            panel, fg_color=COLOURS["bg_surface"],
-            corner_radius=8, height=200)
-        self._log_frame.pack(fill="both", expand=True, padx=10, pady=(0, 14))
+        # Controles
+        controls = ctk.CTkFrame(self.spotify_frame, fg_color="transparent")
+        controls.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 12))
 
-        self._update_stats()
+        self.sp_connect_btn = self._neon_button(
+            controls, "CONNECT", COLOR_SPOTIFY,
+            lambda: self.connect_spotify(silent=False), width=110, height=34,
+        )
+        self.sp_connect_btn.grid(row=0, column=0, padx=(0, 8))
 
-    # ════════════════════════════════════════════════════
-    #   DRAWING & ANIMATION
-    # ════════════════════════════════════════════════════
-    def _draw_ring(self, fraction, colour=None):
-        """Draw arc ring on canvas."""
-        self._canvas.delete("ring")
-        cx, cy, r = 150, 150, 120
-        if colour is None:
-            colour = COLOURS["neon_cyan"] if self.is_study_mode else COLOURS["neon_pink"]
-        dim = COLOURS["dim_cyan"] if self.is_study_mode else COLOURS["dim_pink"]
+        self.sp_prev = self._neon_button(controls, "⏮", COLOR_SPOTIFY,
+                                         self.spotify_prev, width=46, height=34)
+        self.sp_prev.grid(row=0, column=1, padx=4)
+        self.sp_play = self._neon_button(controls, "⏯", COLOR_SPOTIFY,
+                                         self.spotify_toggle, width=46, height=34)
+        self.sp_play.grid(row=0, column=2, padx=4)
+        self.sp_next = self._neon_button(controls, "⏭", COLOR_SPOTIFY,
+                                         self.spotify_next, width=46, height=34)
+        self.sp_next.grid(row=0, column=3, padx=4)
 
-        # Background ring
-        self._canvas.create_arc(cx - r, cy - r, cx + r, cy + r,
-                                  start=90, extent=-360,
-                                  outline=dim, width=10,
-                                  style="arc", tags="ring")
-        # Progress arc
-        if fraction > 0:
-            extent = -fraction * 360
-            self._canvas.create_arc(cx - r, cy - r, cx + r, cy + r,
-                                     start=90, extent=extent,
-                                     outline=colour, width=10,
-                                     style="arc", tags="ring")
-        # Glow dot at leading edge
-        angle_rad = math.radians(90 - fraction * 360)
-        gx = cx + r * math.cos(angle_rad)
-        gy = cy - r * math.sin(angle_rad)
-        for radius, alpha in [(12, 0.15), (7, 0.3), (4, 1.0)]:
-            self._canvas.create_oval(
-                gx - radius, gy - radius, gx + radius, gy + radius,
-                fill=colour, outline="", tags="ring")
+        self.sp_auto_chk = ctk.CTkCheckBox(
+            controls, text="auto-pause on break", variable=self.spotify_auto_pause,
+            text_color=COLOR_DIM, font=self.font_small,
+            fg_color=COLOR_SPOTIFY, hover_color=COLOR_SPOTIFY,
+            border_color=COLOR_SPOTIFY, checkmark_color=COLOR_BG,
+        )
+        self.sp_auto_chk.grid(row=0, column=4, padx=(16, 0))
 
-    def _animate(self):
-        """60 fps animation loop — pulses glow on ring edge."""
-        if self.is_running:
-            self._glow_cycle += 0.12
-        self._draw_ring(self._get_fraction())
-        self.after(50, self._animate)
+    def _build_side_panel(self):
+        self.side = ctk.CTkFrame(self, fg_color=COLOR_PANEL,
+                                 border_color=COLOR_MAGENTA, border_width=2, corner_radius=14)
+        self.side.grid(row=0, column=1, sticky="nsew", padx=(0, 16), pady=16)
+        self.side.grid_columnconfigure(0, weight=1)
 
-    def _get_fraction(self):
-        if self.total_seconds == 0:
-            return 0
-        return max(0.0, min(1.0, self.timer_seconds / self.total_seconds))
+        ctk.CTkLabel(self.side, text="◢ SYSTEM STATS ◣",
+                     text_color=COLOR_MAGENTA, font=self.font_h1)\
+            .grid(row=0, column=0, sticky="ew", padx=18, pady=(18, 4))
 
-    # ════════════════════════════════════════════════════
-    #   TIMER LOGIC
-    # ════════════════════════════════════════════════════
-    def _start_timer(self):
-        if self.is_running:
-            return
+        self.cycle_card = self._stat_card(self.side, "CURRENT CYCLES", "0", COLOR_CYAN)
+        self.cycle_card["frame"].grid(row=1, column=0, sticky="ew", padx=18, pady=8)
+        self.total_card = self._stat_card(self.side, "TOTAL CYCLES (ALL TIME)", "0", COLOR_MAGENTA)
+        self.total_card["frame"].grid(row=2, column=0, sticky="ew", padx=18, pady=8)
+        self.time_card = self._stat_card(self.side, "TIME STUDIED (ALL TIME)", "00h 00m", COLOR_PURPLE)
+        self.time_card["frame"].grid(row=3, column=0, sticky="ew", padx=18, pady=8)
+
+        xp_frame = ctk.CTkFrame(self.side, fg_color=COLOR_PANEL_ALT,
+                                border_color=COLOR_BORDER, border_width=1, corner_radius=10)
+        xp_frame.grid(row=4, column=0, sticky="ew", padx=18, pady=(14, 8))
+        xp_frame.grid_columnconfigure(0, weight=1)
+        head = ctk.CTkFrame(xp_frame, fg_color="transparent")
+        head.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 4))
+        head.grid_columnconfigure(0, weight=1)
+        self.level_label = ctk.CTkLabel(head, text="LVL 01",
+                                        text_color=COLOR_GREEN, font=self.font_h2)
+        self.level_label.grid(row=0, column=0, sticky="w")
+        self.xp_label = ctk.CTkLabel(head, text="0 / 100 XP",
+                                     text_color=COLOR_DIM, font=self.font_small)
+        self.xp_label.grid(row=0, column=1, sticky="e")
+        self.xp_bar = ctk.CTkProgressBar(xp_frame, height=10, progress_color=COLOR_GREEN,
+                                         fg_color=COLOR_BG, border_color=COLOR_GREEN, border_width=1)
+        self.xp_bar.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 12))
+        self.xp_bar.set(0)
+
+        ctk.CTkLabel(self.side, text="// EVENT LOG",
+                     text_color=COLOR_CYAN, font=self.font_h2)\
+            .grid(row=5, column=0, sticky="w", padx=22, pady=(8, 4))
+        self.log_box = ctk.CTkTextbox(self.side, height=160, fg_color=COLOR_BG,
+                                      text_color=COLOR_GREEN, font=pick_mono_font(11),
+                                      border_color=COLOR_BORDER, border_width=1, corner_radius=8)
+        self.log_box.grid(row=6, column=0, sticky="nsew", padx=18, pady=(0, 18))
+        self.side.grid_rowconfigure(6, weight=1)
+        self.log("system online. awaiting input.")
+
+    def _stat_card(self, parent, title, value, color):
+        f = ctk.CTkFrame(parent, fg_color=COLOR_PANEL_ALT,
+                         border_color=COLOR_BORDER, border_width=1, corner_radius=10)
+        f.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(f, text=title, text_color=COLOR_DIM, font=self.font_small)\
+            .grid(row=0, column=0, sticky="w", padx=12, pady=(8, 0))
+        lbl = ctk.CTkLabel(f, text=value, text_color=color,
+                           font=pick_mono_font(22, "bold"))
+        lbl.grid(row=1, column=0, sticky="w", padx=12, pady=(0, 10))
+        return {"frame": f, "value": lbl}
+
+    # ---------- Pomodoro ----------
+    def _sync_remaining(self):
+        minutes = self.break_min.get() if self.is_paused_mode else self.study_min.get()
+        self.remaining = minutes * 60
+        self.total_for_phase = self.remaining
+        self.progress.set(0)
+        self._refresh_timer_label()
+
+    def start(self):
+        if self.is_running: return
         self.is_running = True
-        self._stop_event.clear()
-        threading.Thread(target=self._run_timer, daemon=True).start()
-        threading.Thread(target=lambda: beep("study" if self.is_study_mode else "pause"),
-                         daemon=True).start()
-        self._start_btn.configure(fg_color=COLOURS["dim_cyan"],
-                                   text_color=COLOURS["text_dim"])
+        if self.remaining <= 0: self._sync_remaining()
+        self.log(("break" if self.is_paused_mode else "study") + " phase started.")
+        play_soft_tone(520, 80)
+        self._tick()
 
-    def _stop_timer(self):
-        if not self.is_running:
+    def stop(self):
+        if not self.is_running: return
+        self.is_running = False
+        if self.after_id:
+            self.after_cancel(self.after_id)
+            self.after_id = None
+        self.log("timer paused.")
+
+    def reset(self):
+        self.stop()
+        self.is_paused_mode = False
+        self._update_mode_visuals()
+        self._sync_remaining()
+        self.log("timer reset.")
+
+    def toggle_deep_focus(self):
+        self.deep_focus = not self.deep_focus
+        if self.deep_focus:
+            self.study_min.set(50)
+            self.break_min.set(10)
+            self.side.grid_remove()
+            self.grid_columnconfigure(0, weight=1)
+            self.grid_columnconfigure(1, weight=0)
+            self.deep_btn.configure(text="◈  EXIT DEEP", text_color=COLOR_GREEN,
+                                    border_color=COLOR_GREEN, hover_color=COLOR_GREEN)
+            self.main_panel.configure(border_color=COLOR_MAGENTA)
+            self.log("deep focus engaged.")
+        else:
+            self.side.grid()
+            self.grid_columnconfigure(0, weight=3)
+            self.grid_columnconfigure(1, weight=2)
+            self.deep_btn.configure(text="◈  DEEP FOCUS", text_color=COLOR_MAGENTA,
+                                    border_color=COLOR_MAGENTA, hover_color=COLOR_MAGENTA)
+            self.main_panel.configure(border_color=COLOR_CYAN)
+            self.log("deep focus disengaged.")
+        if not self.is_running: self._sync_remaining()
+
+    def _tick(self):
+        if not self.is_running: return
+        self._refresh_timer_label()
+        pct = 1 - (self.remaining / self.total_for_phase) if self.total_for_phase else 0
+        self.progress.set(max(0, min(1, pct)))
+        if not self.is_paused_mode:
+            self.session_seconds_studied += 1
+        if self.remaining <= 0:
+            self._phase_complete()
             return
+        self.remaining -= 1
+        self.after_id = self.after(1000, self._tick)
+
+    def _phase_complete(self):
         self.is_running = False
-        self._stop_event.set()
-        self._start_btn.configure(fg_color=COLOURS["dim_cyan"],
-                                   text_color=COLOURS["neon_cyan"])
-        self._sub_lbl.configure(text="— PAUSED —")
+        # som suave único
+        play_soft_tone(480, 110)
 
-    def _reset_timer(self):
-        self._stop_timer()
-        self.is_study_mode = True
-        self.timer_seconds = self.study_minutes.get() * 60
-        self.total_seconds = self.timer_seconds
-        self._update_display()
-        self._update_mode_display()
-        self._sub_lbl.configure(text="READY TO INITIATE")
-        self._start_btn.configure(text="▶  START",
-                                   fg_color=COLOURS["dim_cyan"],
-                                   text_color=COLOURS["neon_cyan"])
-
-    def _run_timer(self):
-        while not self._stop_event.is_set() and self.timer_seconds > 0:
-            time.sleep(1)
-            if self._stop_event.is_set():
-                break
-            self.timer_seconds -= 1
-            if self.is_study_mode:
-                self.total_study_sec += 1
-            self.after(0, self._update_display)
-
-        if not self._stop_event.is_set() and self.timer_seconds == 0:
-            self.after(0, self._on_timer_done)
-
-    def _on_timer_done(self):
-        self.is_running = False
-        if self.is_study_mode:
-            # Completed a study block
-            self.cycles_done += 1
-            self.xp_total += XP_PER_CYCLE
-            self._streak += 1
-            self._check_level_up()
-            self._add_log_entry()
-            threading.Thread(target=lambda: beep("complete"), daemon=True).start()
-            self._flash_screen()
-            self.is_study_mode = False
-            self.timer_seconds = self.break_minutes.get() * 60
+        if not self.is_paused_mode:
+            self.cycles_session += 1
+            self.stats["total_cycles"] += 1
+            self.stats["total_seconds"] += self.total_for_phase
+            self._add_xp(self.XP_PER_CYCLE)
+            save_stats(self.stats)
+            self.log(f"cycle #{self.cycles_session} complete. +{self.XP_PER_CYCLE} XP")
+            self.is_paused_mode = True
+            if self.spotify_auto_pause.get():
+                self._spotify_safe(lambda: self.sp.pause_playback(), "auto-pause")
         else:
-            threading.Thread(target=lambda: beep("study"), daemon=True).start()
-            self.is_study_mode = True
-            dur = 50 if self.deep_focus_on else self.study_minutes.get()
-            self.timer_seconds = dur * 60
+            self.log("break finished. back to work.")
+            self.is_paused_mode = False
+            if self.spotify_auto_pause.get():
+                self._spotify_safe(lambda: self.sp.start_playback(), "auto-resume")
 
-        self.total_seconds = self.timer_seconds
-        self._update_mode_display()
-        self._update_display()
-        self._update_xp_panel()
-        self._update_stats()
-        # Auto-start next session
-        self._start_timer()
+        self._update_mode_visuals()
+        self._sync_remaining()
+        self._refresh_stats_panel()
+        self.after(800, self.start)
 
-    def _check_level_up(self):
-        new_level = min(self.xp_total // XP_PER_LEVEL, len(LEVEL_NAMES) - 1)
-        if new_level > self.level:
-            self.level = new_level
-            self._flash_levelup()
+    def _refresh_timer_label(self):
+        m, s = divmod(max(0, self.remaining), 60)
+        self.timer_label.configure(text=f"{m:02d}:{s:02d}")
 
-    # ════════════════════════════════════════════════════
-    #   DISPLAY UPDATES
-    # ════════════════════════════════════════════════════
-    def _update_display(self):
-        m, s = divmod(self.timer_seconds, 60)
-        self._timer_lbl.configure(text=f"{m:02d}:{s:02d}")
-        frac = self._get_fraction()
-        self._progress.set(frac)
-
-        # Colour shift as time runs low
-        if frac < 0.20 and self.is_study_mode:
-            self._timer_lbl.configure(text_color=COLOURS["danger"])
+    def _update_mode_visuals(self):
+        if self.is_paused_mode:
+            self.mode_label.configure(text="● BREAK MODE", text_color=COLOR_MAGENTA)
+            self.timer_label.configure(text_color=COLOR_MAGENTA)
+            self.progress.configure(progress_color=COLOR_MAGENTA, border_color=COLOR_MAGENTA)
+            self.phase_sub.configure(text="> rest cycle :: recharging neural buffers")
         else:
-            colour = COLOURS["neon_cyan"] if self.is_study_mode else COLOURS["neon_pink"]
-            self._timer_lbl.configure(text_color=colour)
+            self.mode_label.configure(text="● STUDY MODE", text_color=COLOR_CYAN)
+            self.timer_label.configure(text_color=COLOR_CYAN)
+            self.progress.configure(progress_color=COLOR_CYAN, border_color=COLOR_CYAN)
+            self.phase_sub.configure(text="> focus protocol active :: do not disengage")
 
-        # Remaining sub-label
-        remaining = f"{m:02d}m {s:02d}s REMAINING"
-        self._sub_lbl.configure(text=remaining)
+    def _refresh_stats_panel(self):
+        self.cycle_card["value"].configure(text=str(self.cycles_session))
+        self.total_card["value"].configure(text=str(self.stats["total_cycles"]))
+        total_min = self.stats["total_seconds"] // 60
+        h, m = divmod(total_min, 60)
+        self.time_card["value"].configure(text=f"{h:02d}h {m:02d}m")
 
-    def _update_mode_display(self):
-        if self.is_study_mode:
-            self._mode_lbl.configure(
-                text="◈  STUDY PROTOCOL ACTIVE",
-                text_color=COLOURS["neon_cyan"])
-            self._progress.configure(progress_color=COLOURS["neon_cyan"])
-        else:
-            self._mode_lbl.configure(
-                text="◫  RECOVERY PROTOCOL ACTIVE",
-                text_color=COLOURS["neon_pink"])
-            self._progress.configure(progress_color=COLOURS["neon_pink"])
+    def _refresh_xp_panel(self):
+        xp = self.stats["xp"]; lvl = self.stats["level"]
+        self.level_label.configure(text=f"LVL {lvl:02d}")
+        self.xp_label.configure(text=f"{xp} / {self.XP_PER_LEVEL} XP")
+        self.xp_bar.set(xp / self.XP_PER_LEVEL)
 
-        # Reset timer display
-        m = (50 if (self.deep_focus_on and self.is_study_mode)
-             else self.study_minutes.get() if self.is_study_mode
-             else self.break_minutes.get())
-        self._timer_lbl.configure(text=f"{m:02d}:00")
-        self._update_display()
+    def _add_xp(self, amount):
+        self.stats["xp"] += amount
+        while self.stats["xp"] >= self.XP_PER_LEVEL:
+            self.stats["xp"] -= self.XP_PER_LEVEL
+            self.stats["level"] += 1
+            self.log(f"⚡ LEVEL UP! now level {self.stats['level']}")
+            play_soft_tone(660, 100)
+        self._refresh_xp_panel()
 
-    def _update_xp_panel(self):
-        xp_in_level = self.xp_total % XP_PER_LEVEL
-        frac = xp_in_level / XP_PER_LEVEL
-        self._xp_bar.set(frac)
-        lvl_name = LEVEL_NAMES[min(self.level, len(LEVEL_NAMES) - 1)]
-        self._level_badge.configure(text=f"LVL {self.level:02d}")
-        self._level_name_lbl.configure(text=f"[ {lvl_name} ]")
-        self._xp_count_lbl.configure(
-            text=f"{xp_in_level} / {XP_PER_LEVEL}")
+    def log(self, msg):
+        ts = time.strftime("%H:%M:%S")
+        self.log_box.insert("end", f"[{ts}] {msg}\n")
+        self.log_box.see("end")
 
-    def _update_stats(self):
-        self._stat_lbls["cycles"].configure(
-            text=f"{self.cycles_done:04d}")
-        h, rem = divmod(self.total_study_sec, 3600)
-        m, s = divmod(rem, 60)
-        if h > 0:
-            self._stat_lbls["study_time"].configure(text=f"{h}h {m:02d}m")
-        else:
-            self._stat_lbls["study_time"].configure(text=f"{m:02d}m {s:02d}s")
-        self._stat_lbls["streak"].configure(
-            text=f"{self._streak:03d} 🔥")
+    # ---------- Spotify ----------
+    def connect_spotify(self, silent=False):
+        if not SPOTIPY_AVAILABLE:
+            self.log("spotipy not installed. run: pip install spotipy")
+            return
+        cid = self.cid_entry.get().strip()
+        csec = self.csec_entry.get().strip()
+        if not cid or not csec:
+            self.log("provide Client ID and Client Secret.")
+            return
+        self.stats["spotify_client_id"] = cid
+        self.stats["spotify_client_secret"] = csec
+        save_stats(self.stats)
 
-    def _add_log_entry(self):
-        ts = datetime.now().strftime("%H:%M")
-        row = ctk.CTkFrame(self._log_frame, fg_color=COLOURS["bg_card"],
-                           corner_radius=4)
-        row.pack(fill="x", pady=2, padx=2)
-        ctk.CTkLabel(row,
-                     text=f"[{ts}] CYCLE #{self.cycles_done:03d}",
-                     font=(self._mono, 9),
-                     text_color=COLOURS["neon_green"]).pack(
-            anchor="w", padx=6, pady=2)
-        ctk.CTkLabel(row,
-                     text=f"+{XP_PER_CYCLE} XP  ◈  {self.study_minutes.get()} min",
-                     font=(self._mono, 8),
-                     text_color=COLOURS["text_mid"]).pack(
-            anchor="w", padx=6, pady=(0, 3))
+        self.sp_status.configure(text="… connecting", text_color=COLOR_DIM)
 
-    # ════════════════════════════════════════════════════
-    #   DEEP FOCUS MODE
-    # ════════════════════════════════════════════════════
-    def _toggle_deep_focus(self):
-        self.deep_focus_on = not self.deep_focus_on
-        if self.deep_focus_on:
-            self._deep_btn.configure(
-                text="⚡ DEEP FOCUS: ON",
-                fg_color=COLOURS["neon_purple"],
-                text_color=COLOURS["bg_void"])
-            self._mode_lbl.configure(
-                text="◈  DEEP FOCUS — 50 MIN PROTOCOL",
-                text_color=COLOURS["neon_amber"])
-            self._timer_lbl.configure(text="50:00",
-                                       text_color=COLOURS["neon_amber"])
-            self._progress.configure(progress_color=COLOURS["neon_amber"])
-            if not self.is_running:
-                self.timer_seconds = 50 * 60
-                self.total_seconds = self.timer_seconds
-                self._update_display()
-        else:
-            self._deep_btn.configure(
-                text="⚡ ACTIVATE DEEP FOCUS",
-                fg_color=COLOURS["dim_purple"],
-                text_color=COLOURS["neon_purple"])
-            self._update_mode_display()
+        def _do():
+            try:
+                auth = SpotifyOAuth(
+                    client_id=cid, client_secret=csec,
+                    redirect_uri=SPOTIFY_REDIRECT, scope=SPOTIFY_SCOPE,
+                    cache_path=SPOTIFY_CACHE, open_browser=True,
+                )
+                # se já houver cache válida não abre browser
+                token = auth.get_cached_token()
+                if not token and not silent:
+                    self.after(0, lambda: self.log("opening browser for spotify auth…"))
+                self.sp = spotipy.Spotify(auth_manager=auth)
+                me = self.sp.current_user()
+                self.after(0, lambda: self._on_spotify_connected(me))
+            except Exception as e:
+                err = str(e)
+                self.after(0, lambda: self._on_spotify_error(err))
+        threading.Thread(target=_do, daemon=True).start()
 
-    # ════════════════════════════════════════════════════
-    #   VISUAL FX
-    # ════════════════════════════════════════════════════
-    def _flash_screen(self):
-        """Brief green flash when a cycle completes."""
-        self.configure(fg_color=COLOURS["dim_cyan"])
-        self.after(120, lambda: self.configure(fg_color=COLOURS["bg_void"]))
+    def _on_spotify_connected(self, me):
+        name = me.get("display_name") or me.get("id", "user")
+        self.sp_status.configure(text=f"● {name}", text_color=COLOR_SPOTIFY)
+        self.log(f"spotify connected as {name}.")
+        self.cred_frame.grid_remove()
+        self._poll_spotify()
 
-    def _flash_levelup(self):
-        """Purple flash on level up."""
-        for i in range(3):
-            self.after(i * 200,
-                       lambda: self.configure(fg_color=COLOURS["dim_purple"]))
-            self.after(i * 200 + 100,
-                       lambda: self.configure(fg_color=COLOURS["bg_void"]))
+    def _on_spotify_error(self, err):
+        self.sp = None
+        self.sp_status.configure(text="○ error", text_color=COLOR_DANGER)
+        short = err if len(err) < 120 else err[:117] + "..."
+        self.log(f"spotify error: {short}")
 
-    def _tick_clock(self):
-        now = datetime.now().strftime("[ %H:%M:%S ]  %a %d %b %Y")
-        self._clock_lbl.configure(text=now)
-        self.after(1000, self._tick_clock)
+    def _spotify_safe(self, fn, label=""):
+        if not self.sp: return
+        def _do():
+            try: fn()
+            except Exception as e:
+                self.after(0, lambda: self.log(f"spotify {label} failed: {e}"))
+        threading.Thread(target=_do, daemon=True).start()
+
+    def spotify_toggle(self):
+        if not self.sp: return
+        def _do():
+            try:
+                cur = self.sp.current_playback()
+                if cur and cur.get("is_playing"):
+                    self.sp.pause_playback()
+                else:
+                    self.sp.start_playback()
+            except Exception as e:
+                self.after(0, lambda: self.log(f"spotify toggle failed: {e}"))
+        threading.Thread(target=_do, daemon=True).start()
+
+    def spotify_next(self): self._spotify_safe(lambda: self.sp.next_track(), "next")
+    def spotify_prev(self): self._spotify_safe(lambda: self.sp.previous_track(), "prev")
+
+    def _poll_spotify(self):
+        if not self.sp: return
+        def _do():
+            try:
+                cur = self.sp.current_playback()
+                if cur and cur.get("item"):
+                    item = cur["item"]
+                    name = item.get("name", "?")
+                    artists = ", ".join(a["name"] for a in item.get("artists", []))
+                    icon = "▶" if cur.get("is_playing") else "❚❚"
+                    text = f"{icon}  {name} — {artists}"
+                else:
+                    text = "— nothing playing —"
+                self.after(0, lambda: self.sp_track.configure(text=text))
+            except Exception:
+                pass
+        threading.Thread(target=_do, daemon=True).start()
+        self._spotify_poll_id = self.after(5000, self._poll_spotify)
 
 
-# ═══════════════════════════════════════════════════════════
-#   DEPENDENCY CHECK + ENTRY POINT
-# ═══════════════════════════════════════════════════════════
-def check_deps():
-    try:
-        import customtkinter
-        return True
-    except ImportError:
-        print("=" * 60)
-        print("  DEPENDENCY MISSING: customtkinter")
-        print("  Install with:  pip install customtkinter")
-        print("=" * 60)
-        return False
+def main():
+    PomodoroApp().mainloop()
 
 
 if __name__ == "__main__":
-    if not check_deps():
-        sys.exit(1)
-
-    app = NexusFocusApp()
-    app.mainloop()
+    main()
